@@ -1835,6 +1835,32 @@ class Room:
                     await lk.set_publish(self.chat_id, self.lk_id(q.uid), False)
                     await self.bcast_part(q)
             await self.broadcast({"t": "toast", "text": "Admin muted everyone"})
+        elif t == "admin.chatclear":
+            # Clear the voice chat's recent messages for everyone (also the ones only kept on the server)
+            self.chat.clear()
+            await db.x("DELETE FROM messages WHERE chat_id=?", (self.chat_id,))
+            await self.broadcast({"t": "chat.clear"})
+            await self.toast(p.uid, "Recent chat cleared")
+        elif t == "admin.end":
+            # End the voice chat, like Telegram's "End voice chat": the music stops and its queue is emptied, the
+            # recording sign goes, and everyone is taken out (voice too) with a message. Anyone can open it again from
+            # the group and a new one starts; bans and the room's settings stay.
+            log.info("voice chat %s ended by %s", self.chat_id, p.uid)
+            self.queue.clear()
+            self.autoplay = False
+            await self._start(None)
+            self.rec = {"on": False, "by": None, "since": 0, "name": ""}
+            self.sticky.clear()  # (a new voice chat starts without the old one's mutes and listeners)
+            who = "An admin" if not p.as_group else self.group_title
+            for q in list(self.parts.values()):
+                await self.send_to(q.uid, {"t": "ended", "by": who})
+            for q in list(self.parts.values()):
+                for c in list(q.conns):
+                    await c.close(4005)
+                ident = self.lk_id(q.uid)
+                await self._gone(q)
+                await lk.remove(self.chat_id, ident)
+            self._left.clear()  # (whoever comes back starts a new visit: no chat read back from this one)
         elif t == "admin.unmuteall":
             for q in list(self.parts.values()):
                 if q.force_muted:

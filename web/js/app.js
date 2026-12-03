@@ -759,6 +759,15 @@ on('ws:react', ({ id, reactions }) => {
   const el = historySheet?.body.querySelector(`.msg[data-id="${id}"]`);
   if (el) el.replaceWith(msgEl(m));
 });
+// an admin cleared the recent chat: gone from the screen and the history too
+on('ws:chat.clear', () => {
+  S.msgs = [];
+  $('#chat-pop')?.replaceChildren();
+  const list = historySheet?.body.querySelector('.chat-list');
+  if (list) list.replaceChildren(h('div', { class: 'empty-note' }, 'No messages.'));
+});
+// an admin ended the voice chat
+on('ws:ended', (m) => { closeWS(); emit('fatal', { title: 'Voice chat ended', text: `${m.by || 'An admin'} ended the voice chat. Open it again from your group to start a new one.` }); });
 on('ws:chat.del', ({ id }) => {
   S.msgs = S.msgs.filter(x => x.id !== id);
   historySheet?.body.querySelector(`.msg[data-id="${id}"]`)?.remove();
@@ -804,6 +813,14 @@ function adminRoom(c) {
     h('div', { class: 'list' },
       actionRow('mic-off', 'Mute everyone', () => { send({ t: 'admin.muteall' }); haptic('warning'); }, '', 'Everyone except admins'),
       actionRow('mic', 'Let everyone speak again', () => send({ t: 'admin.unmuteall' }))),
+    h('div', { class: 'grp-h' }, 'Voice chat'),
+    h('div', { class: 'list' },
+      actionRow('trash', 'Clear recent chat', async () => {
+        if (await confirmBox('Delete all messages of this voice chat for everyone?', 'Clear chat', true)) send({ t: 'admin.chatclear' });
+      }, 'red', 'Removes the messages for everyone'),
+      actionRow('leave', 'End voice chat', async () => {
+        if (await confirmBox('End the voice chat for everyone? The music stops and its queue is cleared. People can open it again from the group.', 'End voice chat', true)) send({ t: 'admin.end' });
+      }, 'red', 'Everyone leaves; the music stops')),
     h('div', { class: 'grp-h' }, 'Private link'),
     h('div', { class: 'list' },
       actionRow('link', 'Copy invite link', () => { pendingLink = (url) => copyText(url); send({ t: 'admin.link' }); }),

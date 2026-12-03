@@ -172,6 +172,7 @@ export function connectWS(opts = {}) {
     if (closedByUs) return;
     if (e.code === 4003) return emit('fatal', { title: 'Removed', text: 'You were removed from this voice chat.' });
     if (e.code === 4004) return emit('fatal', { title: 'Locked', text: 'Admins locked this voice chat.' });
+    if (e.code === 4005) return emit('fatal', { title: 'Voice chat ended', text: 'An admin ended the voice chat. Open it again from your group to start a new one.' });
     if (e.code === 4001) return emit('fatal', { title: 'Session expired', text: 'Close and reopen the voice chat from your group.' });
     emit('ws:down');
     retry = Math.min(retry + 1, 6);

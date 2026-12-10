@@ -774,12 +774,90 @@ def cacheable(info: dict, fmt: dict) -> bool:
 # disk as it comes. YouTube lets this server have a song's file from its first byte, but refuses (403) requests that
 # start further in: fetching it in parallel pieces (tried) got 403 for every piece after the first, and so did a
 # phone asking the server for the middle of a song it didn't have yet (the song stopped at 0:22 or 1:05).
+# ---- phones play a song while the server is still downloading it ----
+# A song's file comes from YouTube once, from its first byte. Phones used to wait for the whole file (or be passed
+# the start straight from YouTube, which it often refused). Now they read the file as it's being written: the first
+# bytes reach every phone (iPhone and Android, the same file) the moment they arrive, and a phone asking for the
+# middle gets it as soon as the download is there.
+_live: dict[str, dict] = {}  # "vid_formatid" -> {tmp, path, size (bytes written), total, failed, cond}
+
+
+async def _live_notify(lv: dict):
+    async with lv["cond"]:
+        lv["cond"].notify_all()
+
+
+async def _live_for(vid: str, fmt: dict, info: dict, wait: float = 4.0) -> dict | None:
+    """The download of this file in progress (started now if needed), once its size is known; None if it isn't
+    there in time, or the file is on disk already."""
+    k, path = f"{vid}_{fmt['id']}", _fmt_path(vid, fmt)
+    if k not in _live and k not in _downloads and cacheable(info, fmt):
+        _start_download(vid, fmt)
+    t0 = time.time()
+    while time.time() - t0 < wait:
+        if os.path.exists(path):
+            return None
+        lv = _live.get(k)
+        if lv and lv["failed"]:
+            return None
+        if lv and lv["total"]:
+            return lv
+        await asyncio.sleep(0.05)
+    return None
+
+
+def _live_response(request: Request, lv: dict, fmt: dict) -> Response:
+    total = lv["total"]
+    m = re.match(r"bytes=(\d*)-(\d*)", request.headers.get("range", "bytes=0-"))
+    if m and not m.group(1) and m.group(2):  # the last N bytes
+        start, end = max(0, total - int(m.group(2))), total - 1
+    else:
+        start = int(m.group(1) or 0) if m else 0
+        end = int(m.group(2)) if m and m.group(2) else total - 1
+    end = min(end, total - 1)
+    if start > end:
+        return Response(status_code=416, headers={"Content-Range": f"bytes */{total}"})
+
+    async def body():
+        try:
+            fh = open(lv["tmp"], "rb")  # (an open file keeps working when it's renamed to the cache's name)
+        except FileNotFoundError:
+            fh = open(lv["path"], "rb")
+        pos, quiet = start, time.time()
+        try:
+            while pos <= end:
+                have = lv["size"]
+                if pos < have:
+                    fh.seek(pos)
+                    data = fh.read(min(have, end + 1, pos + 256 * 1024) - pos)
+                    if not data:
+                        break
+                    pos += len(data)
+                    quiet = time.time()
+                    yield data
+                    continue
+                if lv["failed"] or time.time() - quiet > 20:
+                    return  # (cut short: the phone asks again and gets the song another way)
+                async with lv["cond"]:
+                    try:
+                        await asyncio.wait_for(lv["cond"].wait(), 1)
+                    except asyncio.TimeoutError:
+                        pass
+        finally:
+            fh.close()
+    return StreamingResponse(body(), status_code=206, media_type=_mime(fmt), headers={
+        "Content-Range": f"bytes {start}-{end}/{total}", "Content-Length": str(end - start + 1),
+        "Accept-Ranges": "bytes", "Cache-Control": "no-store"})
+
+
 async def _download(vid: str, fmt: dict, retry: bool = True):
     path = _fmt_path(vid, fmt)
     tmp = path + ".part"
     limit = MAX_VIDEO_FILE if fmt["vcodec"] != "none" else MAX_AUDIO_FILE
     client, headers = stream_http(), fmt["headers"]
     t0 = time.time()
+    key = f"{vid}_{fmt['id']}"
+    lv = _live[key] = {"tmp": tmp, "path": path, "size": 0, "total": 0, "failed": False, "cond": asyncio.Condition()}
     try:
         pos = 0
         with open(tmp, "wb") as fh:
@@ -794,12 +872,19 @@ async def _download(vid: str, fmt: dict, retry: bool = True):
                         raise RuntimeError(f"status {r.status_code}")
                     tail = r.headers.get("content-range", "/0").split("/")[-1].strip()
                     total = int(tail) if tail.isdigit() else 0  # ("*": length unknown)
+                    if r.status_code == 200:
+                        total = int(r.headers.get("content-length") or 0)
                     if total > limit:
                         raise RuntimeError(f"too big to keep ({total // 2**20} MB)")
+                    if total and not lv["total"]:
+                        lv["total"] = total  # (phones can be sent the song from now on)
                     got = 0
-                    async for chunk in r.aiter_bytes(256 * 1024):
+                    async for chunk in r.aiter_bytes(64 * 1024):
                         fh.write(chunk)
+                        fh.flush()  # (so a phone reading along sees it)
                         got += len(chunk)
+                        lv["size"] = pos + got
+                        await _live_notify(lv)
                         if pos + got > limit:
                             raise RuntimeError("too big to keep")
                 finally:
@@ -808,11 +893,14 @@ async def _download(vid: str, fmt: dict, retry: bool = True):
                 if r.status_code == 200 or not got or (total and pos >= total) or (not total and got < CHUNK):
                     break
         os.replace(tmp, path)
+        lv["size"] = os.path.getsize(path)
         STATS["dl_ok_at"], STATS["dl_via"] = time.time(), f"{os.path.getsize(path) // 1024} KB in {time.time() - t0:.1f} s"
         await asyncio.to_thread(_trim_cache)  # (lists and sizes every file: a moment's stall for everyone on the loop)
         if fmt["vcodec"] == "none":
             spawn_analyze(vid, path)
     except _Expired:  # the link went stale (or came without a PO token): get a fresh one and try once more
+        lv["failed"] = True
+        await _live_notify(lv)
         if os.path.exists(tmp):
             os.remove(tmp)
         if not retry:
@@ -834,6 +922,12 @@ async def _download(vid: str, fmt: dict, retry: bool = True):
         STATS["dl_err"], STATS["dl_err_at"] = (str(e) or type(e).__name__)[:200], time.time()
         if os.path.exists(tmp):
             os.remove(tmp)
+    finally:
+        if not os.path.exists(path):
+            lv["failed"] = True
+        await _live_notify(lv)
+        if _live.get(key) is lv:
+            _live.pop(key, None)
 
 
 class _Expired(Exception):
@@ -1061,27 +1155,13 @@ async def stream(request: Request, vid: str, kind: str, codec: str, quality: str
             fmt, path = alt, _cache_path(vid, alt["id"])
         else:
             _served_as[key] = [fmt["id"], time.time()]
-            if cacheable(info, fmt):
-                try:
-                    # (under 4 s: a phone waiting longer than that for its first bytes reloads the song)
-                    await asyncio.wait_for(asyncio.shield(_start_download(vid, fmt)), 3)
-                except Exception:
-                    pass
         while len(_served_as) > 3000:
             _served_as.pop(next(iter(_served_as)))
     if kind == "audio" and not os.path.exists(path):
-        # A request for the middle of the song (the phone has its start already, so it can wait a little): YouTube
-        # refuses those from this server (403), so wait for our download, which goes from the start and has it soon.
-        m = re.match(r"bytes=(\d+)-", request.headers.get("range", ""))
-        if m and int(m.group(1)) > 0:
-            job = _downloads.get(f"{vid}_{fmt['id']}")
-            if job is None and cacheable(info, fmt):
-                job = _start_download(vid, fmt)
-            if job is not None:
-                try:
-                    await asyncio.wait_for(asyncio.shield(job), 12)
-                except Exception:
-                    pass
+        # Not on disk yet: read along with our download of it (started now if needed), from its first bytes.
+        lv = await _live_for(vid, fmt, info)
+        if lv:
+            return _live_response(request, lv, fmt)
     if os.path.exists(path):
         try:
             os.utime(path)  # LRU: mark as recently used (atime is often not updated on volumes)

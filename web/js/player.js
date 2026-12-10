@@ -833,21 +833,10 @@ export async function pip(v) {
   } catch (e) { toast('Picture in picture isn’t available here'); }
 }
 
-// ======================= effects (WebAudio) =======================
-let tapped = false;
-// Android: the song always plays the way it does with an effect on (through Web Audio, set flat: it sounds the
-// same as without). People found the music steady that way when Telegram is minimized, and not without an effect
-// (it jumped to another line, or stopped outside Telegram). Songs then switch without blending (crossfade needs a
-// second plain player); it can be switched off in Audio.
-export const steadyOn = () => !isApple && store.get('steady', true) !== false;
-export function setSteady(v) {
-  store.set('steady', !!v); haptic('select');
-  if (needGraph()) buildGraph(); else releaseGraph();
-  reportCaps();
-}
+let tapped = false; // (a recording needs the music as Web Audio)
 const needGraph = () => {
   if (viaVoice()) return false; // (the music comes through the voice chat)
-  return tapped || steadyOn() || (isApple && P.vol < 0.99); // iPhone ignores <audio>.volume
+  return tapped || (isApple && P.vol < 0.99); // iPhone ignores <audio>.volume
 };
 // effects switched off: move the song back to a plain <audio> element (keeps playing where it was)
 function releaseGraph(force = false) {
@@ -866,7 +855,7 @@ function releaseGraph(force = false) {
   try { G.master.disconnect(); } catch {}
   G = null;
 }
-// The song through Web Audio (Android's steady mode, a recording, an iPhone turned down): just a volume, nothing
+// The song through Web Audio (a recording, an iPhone turned down): just a volume, nothing
 // else. It used to run through the effects' filters, reverb and a compressor even with no effect on, and the
 // compressor squeezed every song: the music sounded flat and muffled.
 function buildGraph() {
